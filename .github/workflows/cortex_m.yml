@@ -17,7 +17,7 @@ jobs:
   cortex-m:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - uses: dtolnay/rust-toolchain@stable
       with:
@@ -29,7 +29,7 @@ jobs:
     - name: Install krabi-caliper host tooling
       run: cargo install krabi-caliper --version 0.4.0 --locked --features cli,campaign
 
-    - uses: actions/cache@v4
+    - uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry
