@@ -10,6 +10,13 @@ on:
   schedule:
     - cron: "41 5 * * 1"
 
+concurrency:
+  # PRs key on the PR number, pushes on the branch. Outside main a newer run
+  # cancels the one in flight; on main runs finish and only queued ones are
+  # superseded.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
 
