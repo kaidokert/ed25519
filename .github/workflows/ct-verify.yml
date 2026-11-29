@@ -31,7 +31,7 @@ jobs:
         # "z" is the pinned profile; deployments commonly build at "s".
         opt: ["s", "z"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.88
         with:
           targets: ${{ matrix.target }}
@@ -84,7 +84,7 @@ jobs:
           - x86_64-unknown-none
         opt: ["s", "z"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.88
         with:
           targets: ${{ matrix.target }}
@@ -114,7 +114,7 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Install valgrind
         run: sudo apt-get update && sudo apt-get install -y valgrind
