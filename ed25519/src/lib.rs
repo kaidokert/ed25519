@@ -227,22 +227,18 @@ pub(crate) fn blind_scalar<const N: usize>(
     blinder: u32,
     modulus: &[u8],
 ) -> zeroize::Zeroizing<[u8; N]> {
-    // Fail-closed limb read; the chunk is always 4 bytes (`chunks_exact`).
-    fn read_le_u32(c: &[u8]) -> u32 {
-        <[u8; 4]>::try_from(c).map(u32::from_le_bytes).unwrap_or(0)
-    }
     debug_assert_eq!(N % 4, 0);
     debug_assert_eq!(modulus.len() % 4, 0);
 
     let mut out = zeroize::Zeroizing::new([0u8; N]);
-    let mut mod_limbs = modulus.chunks_exact(4);
-    let mut scalar_limbs = scalar.chunks_exact(4);
+    let mut mod_limbs = modulus.as_chunks::<4>().0.iter();
+    let mut scalar_limbs = scalar.as_chunks::<4>().0.iter();
     let mut carry: u32 = 0;
-    for out_limb in out.chunks_exact_mut(4) {
-        let m = mod_limbs.next().map(read_le_u32).unwrap_or(0);
-        let s = scalar_limbs.next().map(read_le_u32).unwrap_or(0);
+    for out_limb in out.as_chunks_mut::<4>().0 {
+        let m = mod_limbs.next().map_or(0, |c| u32::from_le_bytes(*c));
+        let s = scalar_limbs.next().map_or(0, |c| u32::from_le_bytes(*c));
         let (lo, hi) = const_num_traits::CarryingMul::carrying_mul_add(blinder, m, carry, s);
-        out_limb.copy_from_slice(&lo.to_le_bytes());
+        *out_limb = lo.to_le_bytes();
         carry = hi;
     }
     debug_assert_eq!(carry, 0);
