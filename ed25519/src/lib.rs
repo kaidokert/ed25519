@@ -34,7 +34,7 @@
 //!
 //! # Features
 //!
-//! - `std` (default) — enables logging and timing
+//! - `std` (default) — links the standard library
 //! - `fixed-bigint` — enables the `fixed-bigint` backend
 //! - `no_std` compatible with `--no-default-features`
 //!
