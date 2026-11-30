@@ -11,8 +11,6 @@ keywords = ["ed25519", "x25519", "curve25519", "no_std", "embedded"]
 categories = ["cryptography", "no-std", "no-std::no-alloc"]
 
 [dependencies]
-log = { version = "0.4", optional = true }
-env_logger = { version = "0.11", optional = true }
 modmath = { version = "0.7.0", features = ["zeroize", "constrained"] }
 fixed-bigint = { version = "0.7.0", default-features = false, features = ["use-unsafe", "zeroize", "cios"], optional = true }
 subtle = { version = "2.6", default-features = false }
@@ -33,7 +31,7 @@ num-bigint = { git = "https://github.com/kaidokert/num-bigint.git", tag = "v0.4.
 
 [features]
 default = ["std", "sha512-hmac-sha512"]
-std = ["log", "env_logger"]
+std = []
 defmt = []
 fixed-bigint = ["dep:fixed-bigint"]
 fixed-bigint-u64 = ["fixed-bigint"]
