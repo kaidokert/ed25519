@@ -62,17 +62,7 @@ where
     /// Runs `h = SHA-512(seed)`; splits into clamped scalar and nonce
     /// prefix; computes and caches the compressed public key.
     pub fn from_seed(seed: &[u8; 32]) -> Result<Self, SignError> {
-        let h = sha512(&[seed]);
-
-        let mut a_bytes = zeroize::Zeroizing::new([0u8; 32]);
-        a_bytes.copy_from_slice(&h[..32]);
-        // RFC 8032 §5.1.5: clamp the low 32 bytes.
-        a_bytes[0] &= 248;
-        a_bytes[31] &= 127;
-        a_bytes[31] |= 64;
-
-        let mut prefix = zeroize::Zeroizing::new([0u8; 32]);
-        prefix.copy_from_slice(&h[32..64]);
+        let (a_bytes, prefix) = expand_seed(seed);
 
         // Cache the compressed pubkey: A = a·G then compress.
         let field = Curve25519FieldCt::<T>::curve25519()?;
@@ -88,10 +78,46 @@ where
         })
     }
 
+    /// [`from_seed`](Self::from_seed) with `a·G` masked as in
+    /// [`sign_blinded`]: the scalar blinded by a multiple of `ℓ` and the
+    /// ladder started from a λ-scaled identity, both drawn from `rng`.
+    /// Returns [`SignError::Rng`] if `rng` fails.
+    #[cfg(feature = "krabi-crypto-hal")]
+    pub(crate) fn from_seed_blinded<R>(rng: &mut R, seed: &[u8; 32]) -> Result<Self, SignError>
+    where
+        R: rand_core::TryCryptoRng + ?Sized,
+    {
+        let (a_bytes, prefix) = expand_seed(seed);
+        let field = Curve25519FieldCt::<T>::curve25519()?;
+        let public = blinded_base_mult(rng, &field, &a_bytes)?;
+
+        Ok(SigningKey {
+            a_bytes,
+            prefix,
+            public,
+            _marker: PhantomData,
+        })
+    }
+
     /// Compressed Ed25519 public key (32 bytes).
     pub fn public_key(&self) -> [u8; 32] {
         self.public
     }
+}
+
+/// RFC 8032 §5.1.5: the clamped scalar `a` and the nonce prefix.
+fn expand_seed(seed: &[u8; 32]) -> (zeroize::Zeroizing<[u8; 32]>, zeroize::Zeroizing<[u8; 32]>) {
+    let h = sha512(&[seed]);
+
+    let mut a_bytes = zeroize::Zeroizing::new([0u8; 32]);
+    a_bytes.copy_from_slice(&h[..32]);
+    a_bytes[0] &= 248;
+    a_bytes[31] &= 127;
+    a_bytes[31] |= 64;
+
+    let mut prefix = zeroize::Zeroizing::new([0u8; 32]);
+    prefix.copy_from_slice(&h[32..64]);
+    (a_bytes, prefix)
 }
 
 /// Sign `msg` under `sk`. Builds the p-field and q-field internally;
@@ -215,47 +241,56 @@ where
         + const_num_traits::ToBytes<Bytes = <T as const_num_traits::ToBytes>::Bytes>,
     <T as const_num_traits::ToBytes>::Bytes: zeroize::Zeroize,
 {
+    sign_masked(rng, sk, msg, Nonce::Hedged)
+}
+
+/// How a masked signature derives its nonce `r`.
+#[derive(Clone, Copy)]
+pub(crate) enum Nonce {
+    /// `SHA-512(prefix ‖ Z ‖ M)` with `Z` drawn from the RNG.
+    Hedged,
+    /// `SHA-512(prefix ‖ M)`, so the signature is the RFC 8032 one and the
+    /// RNG drives only the masks.
+    #[cfg_attr(not(feature = "krabi-crypto-hal"), allow(dead_code))]
+    Rfc8032,
+}
+
+/// [`sign_blinded`] with the nonce chosen by `nonce`. The masks of `r·G`
+/// and `k·a` are the same either way.
+pub(crate) fn sign_masked<T, R>(
+    rng: &mut R,
+    sk: &SigningKey<T>,
+    msg: &[u8],
+    nonce: Nonce,
+) -> Result<[u8; 64], SignError>
+where
+    T: SignBackend,
+    R: rand_core::TryCryptoRng + ?Sized,
+    for<'a> &'a T: const_num_traits::WrappingAdd<Output = T>
+        + const_num_traits::WrappingSub<Output = T>
+        + const_num_traits::ToBytes<Bytes = <T as const_num_traits::ToBytes>::Bytes>,
+    <T as const_num_traits::ToBytes>::Bytes: zeroize::Zeroize,
+{
     let p_field = Curve25519FieldCt::<T>::curve25519()?;
     let q_field = scalar_field::curve25519_ct::<T>()?;
     let p_field = &p_field;
     let q_field = &q_field;
     let q = crate::from_le_bytes::<T>(&Q_BYTES);
 
-    // Hedged nonce.
-    let mut z = zeroize::Zeroizing::new([0u8; 32]);
-    rng.try_fill_bytes(&mut *z).map_err(|_| SignError::Rng)?;
-    let r = sha512_modq_ct::<T>(&[&*sk.prefix, &*z, msg], &q);
+    let r = match nonce {
+        Nonce::Hedged => {
+            let mut z = zeroize::Zeroizing::new([0u8; 32]);
+            rng.try_fill_bytes(&mut *z).map_err(|_| SignError::Rng)?;
+            sha512_modq_ct::<T>(&[&*sk.prefix, &*z, msg], &q)
+        }
+        Nonce::Rfc8032 => sha512_modq_ct::<T>(&[&*sk.prefix, msg], &q),
+    };
 
-    // R = r·G, scalar-blinded with a projectively randomized ladder start.
     let r_bytes = crate::to_le_bytes_ct(&*r);
     let r_bytes_slice: &[u8] = r_bytes.as_ref();
     let mut r_le = zeroize::Zeroizing::new([0u8; 32]);
     r_le.copy_from_slice(&r_bytes_slice[..32]);
-    let mut r2_bytes = [0u8; 4];
-    rng.try_fill_bytes(&mut r2_bytes)
-        .map_err(|_| SignError::Rng)?;
-    let r_blinded = crate::blind_scalar::<ED_BLINDED_SCALAR_BYTES>(
-        &r_le,
-        u32::from_le_bytes(r2_bytes),
-        &Q_BYTES,
-    );
-
-    // λ ∈ F_p \ {0}: mask the top bit, then CT-replace {0, p} (both reduce to 0
-    // and degenerate the start) with 1.
-    let mut lambda_bytes = zeroize::Zeroizing::new([0u8; 32]);
-    rng.try_fill_bytes(&mut *lambda_bytes)
-        .map_err(|_| SignError::Rng)?;
-    lambda_bytes[31] &= 0x7f;
-    let p_t = crate::from_le_bytes::<T>(&P_BYTES);
-    let mut lambda_t = zeroize::Zeroizing::new(crate::from_le_bytes::<T>(&*lambda_bytes));
-    let is_zero = subtle::ConstantTimeEq::ct_eq(&*lambda_t, &T::zero());
-    let is_p = subtle::ConstantTimeEq::ct_eq(&*lambda_t, &p_t);
-    *lambda_t = T::conditional_select(&*lambda_t, &T::one(), is_zero | is_p);
-    let lambda = p_field.reduce(&*lambda_t);
-
-    let g = base_point_ct(p_field);
-    let r_point = scalar_mult_blinded_ct(p_field, &g, &*r_blinded, &lambda);
-    let r_encoded = point_compress_ct(&r_point, p_field);
+    let r_encoded = blinded_base_mult(rng, p_field, &r_le)?;
 
     // k = SHA-512(R || A || M) mod q (public).
     let k = sha512_modq_ct::<T>(&[&r_encoded, &sk.public, msg], &q);
@@ -283,6 +318,48 @@ where
     sig[..32].copy_from_slice(&r_encoded);
     sig[32..64].copy_from_slice(&s_bytes_slice[..32]);
     Ok(sig)
+}
+
+/// `scalar·G`, compressed. The ladder runs on `scalar + r₂·ℓ` with a 32-bit
+/// `r₂` and starts from a λ-scaled identity; `r₂` and λ are drawn from `rng`.
+fn blinded_base_mult<T, R>(
+    rng: &mut R,
+    p_field: &Curve25519FieldCt<T>,
+    scalar: &[u8; 32],
+) -> Result<[u8; 32], SignError>
+where
+    T: SignBackend,
+    R: rand_core::TryCryptoRng + ?Sized,
+    for<'a> &'a T: const_num_traits::WrappingAdd<Output = T>
+        + const_num_traits::WrappingSub<Output = T>
+        + const_num_traits::ToBytes<Bytes = <T as const_num_traits::ToBytes>::Bytes>,
+    <T as const_num_traits::ToBytes>::Bytes: zeroize::Zeroize,
+{
+    let mut r2_bytes = [0u8; 4];
+    rng.try_fill_bytes(&mut r2_bytes)
+        .map_err(|_| SignError::Rng)?;
+    let blinded = crate::blind_scalar::<ED_BLINDED_SCALAR_BYTES>(
+        scalar,
+        u32::from_le_bytes(r2_bytes),
+        &Q_BYTES,
+    );
+
+    // λ ∈ F_p \ {0}: mask the top bit, then CT-replace {0, p} (both reduce to 0
+    // and degenerate the start) with 1.
+    let mut lambda_bytes = zeroize::Zeroizing::new([0u8; 32]);
+    rng.try_fill_bytes(&mut *lambda_bytes)
+        .map_err(|_| SignError::Rng)?;
+    lambda_bytes[31] &= 0x7f;
+    let p_t = crate::from_le_bytes::<T>(&P_BYTES);
+    let mut lambda_t = zeroize::Zeroizing::new(crate::from_le_bytes::<T>(&*lambda_bytes));
+    let is_zero = subtle::ConstantTimeEq::ct_eq(&*lambda_t, &T::zero());
+    let is_p = subtle::ConstantTimeEq::ct_eq(&*lambda_t, &p_t);
+    *lambda_t = T::conditional_select(&*lambda_t, &T::one(), is_zero | is_p);
+    let lambda = p_field.reduce(&*lambda_t);
+
+    let g = base_point_ct(p_field);
+    let point = scalar_mult_blinded_ct(p_field, &g, &*blinded, &lambda);
+    Ok(point_compress_ct(&point, p_field))
 }
 
 #[cfg(all(test, feature = "fixed-bigint"))]

@@ -71,6 +71,8 @@ pub use signing_key::{SignError, SigningKey};
 // to `hazmat`. The top-level free `sign` is gone — use the `Signer` trait.
 #[cfg(any(feature = "sha512-hmac-sha512", feature = "sha512-sha2"))]
 use signing_key::sign;
+#[cfg(feature = "krabi-crypto-hal")]
+pub mod crypto_hal;
 pub(crate) mod x25519;
 pub mod x25519_kem;
 

@@ -3,3 +3,7 @@ resolver = "3"
 
 members = [ "ed25519" ]
 exclude = [ "avr_demo", "cortex_m_demo", "riscv_demo", "ct-verify" ]
+
+# krabi-crypto-hal is not on crates.io yet.
+[patch.crates-io]
+krabi-crypto-hal = { git = "https://github.com/kaidokert/krabi-crypto-hal-rs", tag = "v0.1.0-alpha.1" }
