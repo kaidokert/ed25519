@@ -1,10 +1,10 @@
-//! This crate as a software machine for `krabi-crypto-hal`: X25519 as
-//! [`KeyExchange`], and with a SHA-512 backend Ed25519 as `Verify` and
+//! A software machine for the `krabi-crypto-hal` traits: X25519 as
+//! [`KeyExchange`] and, with a SHA-512 backend, Ed25519 as `Verify` and
 //! `Sign`.
 //!
-//! A consumer written against those traits runs on [`Soft`] or on a hardware
-//! accelerator without change. `Soft` is zero-sized and its methods call the
-//! functions the key types and [`hazmat`](crate::hazmat) do.
+//! A consumer written against those traits can run on [`Soft`] or on any
+//! other machine that implements them. `Soft` is zero-sized; its methods call
+//! the same functions as the key types and [`hazmat`](crate::hazmat).
 
 use core::marker::PhantomData;
 
@@ -32,21 +32,24 @@ mod sealed {
 ///
 /// A blinded machine masks both ladders of an exchange, `k·9` in `generate`
 /// and `k·u` in `agree`, with a 32-bit scalar mask and a projective
-/// coordinate mask each. About twice the cost.
+/// coordinate mask each. This costs about twice as much as an unblinded
+/// exchange.
 ///
-/// The machine holds no generator. `generate` hashes its entropy once with
+/// The machine holds no RNG. `generate` hashes its entropy once with
 /// SHA-512, unmasked: part of the digest masks its own ladder, and a hash of
 /// the rest gives the masks the secret carries for `agree`. `agree` consumes
-/// the secret, so no mask is used twice.
+/// the secret, so as long as each `generate` gets fresh entropy, as the HAL
+/// requires, no mask is used twice.
 ///
-/// A blinded machine also signs Ed25519 hedged and masked: the entropy of
-/// a signature is expanded with SHA-512 into the nonce hedge, the masks of
-/// `r·G` and the split of the secret scalar in `k·a`.
+/// A blinded machine also masks Ed25519. A signature keeps the RFC 8032
+/// nonce, so it is the same for any entropy; the entropy is hashed with the
+/// public key and the message into the masks of `r·G` and the split of the
+/// secret scalar in `k·a`. Importing a key masks `a·G` the same way.
 ///
 /// The hash buffers what it is given: the X25519 scalar, which is the
-/// entropy of `generate`, and the entropy of a signature. With `sha512-sha2`
-/// that buffer is wiped when the hash is dropped; `hmac-sha512` leaves it on
-/// the stack.
+/// entropy of `generate`, the entropy of a signature or an import, and the
+/// message. With `sha512-sha2` that buffer is wiped when the hash is
+/// dropped; `hmac-sha512` leaves it on the stack.
 pub trait Hardening: sealed::Sealed + 'static {
     const BLIND: bool;
     #[doc(hidden)]
@@ -248,26 +251,29 @@ mod eddsa {
     use crate::curve25519_field::{
         Curve25519Field, Curve25519FieldCt, CurveSetupError, VerifyField,
     };
-    use crate::signing_key::{SignError, sign, sign_blinded};
+    use crate::signing_key::{Nonce, SignError, sign, sign_masked};
     use crate::strict::verify_with_field;
     use crate::strict_sign::sha512;
     use crate::{SignBackend, UnsignedModularInt, VerifyBackend};
 
-    const HEDGE_DOMAIN: &[u8] = b"ed25519_heapless sign hedge";
+    const SIGN_DOMAIN: &[u8] = b"ed25519_heapless sign mask";
+    const IMPORT_DOMAIN: &[u8] = b"ed25519_heapless import mask";
     const BLOCK: usize = 64;
 
-    /// The hedge and masks of one blinded signature: SHA-512 of the entropy
-    /// in counter mode, handed out in the order they are asked for.
+    /// The masks of one blinded signature or import: a SHA-512 of `parts`,
+    /// the first of which is a domain, expanded with SHA-512 in counter mode
+    /// and handed out in the order they are asked for.
     struct Expanded {
         octets: Zeroizing<[u8; 2 * BLOCK]>,
         used: usize,
     }
 
     impl Expanded {
-        fn new(entropy: &[u8; 32]) -> Self {
+        fn new(parts: &[&[u8]]) -> Self {
+            let seed = sha512(parts);
             let mut octets = Zeroizing::new([0; 2 * BLOCK]);
             for (counter, block) in (0u8..).zip(octets.as_chunks_mut::<BLOCK>().0) {
-                *block = *sha512(&[HEDGE_DOMAIN, &[counter], entropy]);
+                *block = *sha512(&[&[counter], &seed[..]]);
             }
             Self { octets, used: 0 }
         }
@@ -300,9 +306,10 @@ mod eddsa {
             Ok(u64::from_le_bytes(word))
         }
 
-        /// One signature draws 100 of the 128 octets. A request past the
-        /// end fails and leaves `out` zero, so a signer that comes to draw
-        /// more cannot run with a mask it did not get.
+        /// A signature draws 68 of the 128 octets and an import 36. A
+        /// request past the end fails and leaves `out` zero, so a caller
+        /// that draws more fails with [`ErrorKind::Backend`] and never uses a
+        /// zero mask.
         fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), Exhausted> {
             out.zeroize();
             let from = self
@@ -325,9 +332,8 @@ mod eddsa {
         }
     }
 
-    /// A carrier verification runs on. Its personality picks the field,
-    /// so one constant-time carrier can serve a whole machine and a
-    /// variable-time one gives the faster verify.
+    /// A carrier for verification. Its personality selects the field:
+    /// `Nct` gives the variable-time field, `Ct` the constant-time one.
     pub trait VerifyCarrier: Sized {
         #[doc(hidden)]
         type Field: VerifyField<Self>;
@@ -386,8 +392,8 @@ mod eddsa {
         }
     }
 
-    /// All the checks of RFC 8032 §5.1.7 are this crate's: a non-canonical
-    /// `S`, a key or `R` that does not decode, give [`VerifyError::Invalid`].
+    /// Applies this crate's RFC 8032 §5.1.7 checks: a non-canonical `S`, or
+    /// a key or `R` that does not decode, gives [`VerifyError::Invalid`].
     impl<Tv, Tct, H> Verify<Ed25519> for Soft<Tv, Tct, H>
     where
         Tv: VerifyCarrier + VerifyBackend,
@@ -413,20 +419,29 @@ mod eddsa {
     impl<Tv, Tct, H> Soft<Tv, Tct, H>
     where
         Tct: SignBackend,
+        H: Hardening,
         for<'a> &'a Tct: const_num_traits::WrappingAdd<Output = Tct>
             + const_num_traits::WrappingSub<Output = Tct>
             + const_num_traits::ToBytes<Bytes = <Tct as const_num_traits::ToBytes>::Bytes>,
         <Tct as const_num_traits::ToBytes>::Bytes: Zeroize,
     {
-        /// Takes the RFC 8032 seed. The public key is derived here with an
-        /// unmasked `a·G`, on a [`Blinded`](super::Blinded) machine too.
+        /// Takes the RFC 8032 seed and computes the public key. A
+        /// [`Blinded`](super::Blinded) machine masks `a·G` with `entropy`,
+        /// which must be fresh as for [`Sign::sign`]; an unblinded one
+        /// ignores it.
         pub fn import_signing_key(
             &mut self,
             seed: &[u8; 32],
+            entropy: &[u8; 32],
         ) -> Result<SigningKey<Ed25519, crate::SigningKey<Tct>>, ErrorKind> {
-            crate::SigningKey::from_seed(seed)
-                .map(SigningKey::new)
-                .map_err(sign_error)
+            if H::BLIND {
+                let mut masks = Expanded::new(&[IMPORT_DOMAIN, entropy]);
+                crate::SigningKey::from_seed_blinded(&mut masks, seed)
+            } else {
+                crate::SigningKey::from_seed(seed)
+            }
+            .map(SigningKey::new)
+            .map_err(sign_error)
         }
     }
 
@@ -452,10 +467,10 @@ mod eddsa {
             Ok(())
         }
 
-        /// An unblinded machine signs deterministically as RFC 8032 does and
-        /// ignores `entropy`. A blinded one hedges the nonce with it and
-        /// masks `r·G` and `k·a`, so its signatures differ per call.
-        /// `signature` is zero after any error.
+        /// Signs as RFC 8032 does, so the signature does not depend on
+        /// `entropy`. An unblinded machine ignores `entropy`; a blinded one
+        /// masks `r·G` and `k·a` with it. `signature` is zero after any
+        /// error.
         fn sign(
             &mut self,
             key: &SigningKey<Ed25519, crate::SigningKey<Tct>>,
@@ -466,7 +481,9 @@ mod eddsa {
             signature.zeroize();
             let key = key.as_inner();
             *signature = if H::BLIND {
-                sign_blinded(&mut Expanded::new(entropy), key, input)
+                let public = key.public_key();
+                let mut masks = Expanded::new(&[SIGN_DOMAIN, entropy, &public, input]);
+                sign_masked(&mut masks, key, input, Nonce::Rfc8032)
             } else {
                 sign(key, input)
             }
@@ -479,24 +496,30 @@ mod eddsa {
     mod tests {
         use rand_core::TryRng;
 
-        use super::Expanded;
+        use super::{Expanded, IMPORT_DOMAIN, SIGN_DOMAIN};
 
         #[test]
-        fn the_expansion_follows_the_entropy() {
-            let draw = |entropy| {
+        fn the_expansion_follows_every_part() {
+            let draw = |parts: &[&[u8]]| {
                 let mut out = [0; 128];
-                Expanded::new(&entropy).try_fill_bytes(&mut out).unwrap();
+                Expanded::new(parts).try_fill_bytes(&mut out).unwrap();
                 out
             };
-            let one = draw([7; 32]);
-            assert_eq!(one, draw([7; 32]));
+            let one = draw(&[SIGN_DOMAIN, &[7; 32], b"m"]);
+            assert_eq!(one, draw(&[SIGN_DOMAIN, &[7; 32], b"m"]));
             assert_ne!(one[..64], one[64..]);
-            assert_ne!(one, draw([8; 32]));
+            for other in [
+                draw(&[SIGN_DOMAIN, &[8; 32], b"m"]),
+                draw(&[SIGN_DOMAIN, &[7; 32], b"n"]),
+                draw(&[IMPORT_DOMAIN, &[7; 32], b"m"]),
+            ] {
+                assert_ne!(one, other);
+            }
         }
 
         #[test]
         fn an_overdraw_fails_and_leaves_zeros() {
-            let mut stream = Expanded::new(&[7; 32]);
+            let mut stream = Expanded::new(&[SIGN_DOMAIN, &[7; 32]]);
             stream.try_fill_bytes(&mut [0; 100]).unwrap();
             let mut out = [0xaa; 29];
             assert!(stream.try_fill_bytes(&mut out).is_err());

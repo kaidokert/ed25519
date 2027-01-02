@@ -51,6 +51,12 @@ jobs:
     - name: Test with fixed-bigint (integration tests)
       run: cargo test -p ed25519_heapless --features fixed-bigint --verbose
 
+    - name: Clippy and test the krabi-crypto-hal machine
+      run: |
+        cargo clippy -p ed25519_heapless --features fixed-bigint,krabi-crypto-hal -- -D warnings
+        cargo test -p ed25519_heapless --features fixed-bigint,krabi-crypto-hal --lib --test crypto_hal --verbose
+        cargo test -p ed25519_heapless --no-default-features --features std,fixed-bigint,krabi-crypto-hal,sha512-sha2 --lib --test crypto_hal --verbose
+
     - name: Build for no_std
       run: cargo build -p ed25519_heapless --no-default-features
 

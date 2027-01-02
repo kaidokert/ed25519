@@ -7,8 +7,8 @@ use krabi_crypto_hal::alg::X25519;
 use krabi_crypto_hal::{Error as _, ErrorKind, KeyExchange};
 
 type U256 = FixedUInt<u32, 8, const_num_traits::Ct>;
-/// Wider than the field, as a consumer with one carrier for every
-/// algorithm has.
+/// A carrier wider than the field, as used by a consumer that has one
+/// carrier for every algorithm.
 type Wide = FixedUInt<u32, 16, const_num_traits::Ct>;
 type Narrow = FixedUInt<u32, 4, const_num_traits::Ct>;
 type Plain = Soft<U256>;
@@ -224,12 +224,10 @@ mod blinded {
 
 #[cfg(any(feature = "sha512-hmac-sha512", feature = "sha512-sha2"))]
 mod eddsa {
-    use ed25519_heapless::VerifyingKey;
     use ed25519_heapless::crypto_hal::{Blinded, Soft};
     use fixed_bigint::FixedUInt;
     use krabi_crypto_hal::alg::Ed25519;
     use krabi_crypto_hal::{Error as _, ErrorKind, Sign, Verify, VerifyError};
-    use signature::Verifier;
 
     use super::{Narrow, U256, Wide, entropy, hex};
 
@@ -295,7 +293,7 @@ mod eddsa {
     fn the_rfc_8032_signatures() {
         let mut machine = Plain::new();
         for (seed, public, message, signature) in RFC_8032 {
-            let key = machine.import_signing_key(&hex(seed)).unwrap();
+            let key = machine.import_signing_key(&hex(seed), &entropy(9)).unwrap();
             assert_eq!(
                 sign_and_check(&mut machine, &key, message, &entropy(1)),
                 Ok((hex(public), hex64(signature)))
@@ -323,7 +321,7 @@ mod eddsa {
     fn one_constant_time_carrier_serves_the_whole_machine() {
         let mut machine = Soft::<U256>::new();
         let (seed, public, message, signature) = RFC_8032[2];
-        let key = machine.import_signing_key(&hex(seed)).unwrap();
+        let key = machine.import_signing_key(&hex(seed), &entropy(9)).unwrap();
         assert_eq!(
             sign_and_check(&mut machine, &key, message, &entropy(1)),
             Ok((hex(public), hex64(signature)))
@@ -334,31 +332,32 @@ mod eddsa {
     #[test]
     fn wide_carriers_sign_and_verify() {
         let mut blinded = Soft::<WidePublic, Wide, Blinded>::new();
-        let key = blinded.import_signing_key(&hex(RFC_8032[2].0)).unwrap();
+        let key = blinded
+            .import_signing_key(&hex(RFC_8032[2].0), &entropy(9))
+            .unwrap();
         assert_rfc_8032(&mut blinded, &key);
 
         let mut single = Soft::<Wide>::new();
-        let key = single.import_signing_key(&hex(RFC_8032[2].0)).unwrap();
+        let key = single
+            .import_signing_key(&hex(RFC_8032[2].0), &entropy(9))
+            .unwrap();
         assert_rfc_8032(&mut single, &key);
     }
 
     #[test]
-    fn a_blinded_machine_hedges_with_the_entropy() {
+    fn a_blinded_machine_gives_the_rfc_8032_signatures_for_any_entropy() {
         let mut machine = Masked::new();
-        let (seed, public, message, deterministic) = RFC_8032[2];
-        let key = machine.import_signing_key(&hex(seed)).unwrap();
-
-        let (one_public, one) = sign_and_check(&mut machine, &key, message, &entropy(1)).unwrap();
-        let (_, same) = sign_and_check(&mut machine, &key, message, &entropy(1)).unwrap();
-        let (_, other) = sign_and_check(&mut machine, &key, message, &entropy(2)).unwrap();
-        assert_eq!(one_public, hex(public));
-        assert_eq!(one, same);
-        assert_ne!(one, other);
-        assert_ne!(one, hex64(deterministic));
-
-        VerifyingKey::<Public>::from_bytes(one_public)
-            .verify(message, &one)
-            .unwrap();
+        for (seed, public, message, signature) in RFC_8032 {
+            for draw in [1, 2] {
+                let key = machine
+                    .import_signing_key(&hex(seed), &entropy(draw + 10))
+                    .unwrap();
+                assert_eq!(
+                    sign_and_check(&mut machine, &key, message, &entropy(draw)),
+                    Ok((hex(public), hex64(signature)))
+                );
+            }
+        }
     }
 
     #[test]
@@ -442,7 +441,7 @@ mod eddsa {
         );
         assert_eq!(
             Soft::<Public, Narrow>::new()
-                .import_signing_key(&[1; 32])
+                .import_signing_key(&[1; 32], &entropy(9))
                 .err(),
             Some(ErrorKind::Unsupported)
         );
